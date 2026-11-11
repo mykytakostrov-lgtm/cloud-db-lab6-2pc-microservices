@@ -1,0 +1,19 @@
+# Terraform state & providers
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+.terraform.lock.hcl
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets & local dumps
+.env
+*.pem
+*.key
+*.sql
+*.log
