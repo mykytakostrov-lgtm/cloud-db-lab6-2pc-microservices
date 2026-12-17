@@ -1,17 +1,45 @@
-# bank_service.py — Мікросервіс «Банк» (Порт 8082, Учасник 2PC + API Рівня 1)
-import os, pymysql
+# bank_service.py - Мікросервіс "Банк" (Порт 8082, Учасник 2PC + API Рівня 1)
+import os
+import time
+import pymysql
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
-def get_db():
-    return pymysql.connect(
-        host=os.environ["RDS_HOST"], user=os.environ["RDS_USER"],
-        password=os.environ["RDS_PASS"], database="bank",
-        cursorclass=pymysql.cursors.DictCursor, autocommit=False
+
+def get_db(use_db=True):
+    kwargs = dict(
+        host=os.environ["RDS_HOST"],
+        user=os.environ["RDS_USER"],
+        password=os.environ["RDS_PASS"],
+        cursorclass=pymysql.cursors.DictCursor,
+        autocommit=False,
     )
+    if use_db:
+        kwargs["database"] = "bank"
+    return pymysql.connect(**kwargs)
+
+
+def wait_for_db():
+    for attempt in range(30):
+        try:
+            conn = get_db(use_db=False)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "CREATE DATABASE IF NOT EXISTS bank "
+                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                )
+            conn.commit()
+            conn.close()
+            return
+        except Exception as exc:
+            print(f"[BANK] Очікування RDS ({attempt + 1}/30): {exc}", flush=True)
+            time.sleep(2)
+    raise RuntimeError("Не вдалося підключитися до RDS bank")
+
 
 def init_db():
+    wait_for_db()
     conn = get_db()
     with conn.cursor() as cur:
         cur.execute("""
@@ -25,13 +53,14 @@ def init_db():
                 tx_id VARCHAR(64) PRIMARY KEY,
                 user_id VARCHAR(32) NOT NULL,
                 amount INT NOT NULL,
-                state VARCHAR(20) NOT NULL -- PREPARED | COMMITTED | ABORTED
+                state VARCHAR(20) NOT NULL
             )
         """)
         for i in range(1, 21):
             cur.execute("INSERT IGNORE INTO accounts VALUES (%s, 1500)", (f"u{i}",))
     conn.commit()
     conn.close()
+
 
 @app.route("/admin/reset", methods=["POST"])
 def reset():
@@ -44,16 +73,20 @@ def reset():
     conn.close()
     return jsonify({"status": "ok"}), 200
 
+
 @app.route("/state", methods=["GET"])
 def state():
     conn = get_db()
     with conn.cursor() as cur:
         cur.execute("SELECT user_id, balance FROM accounts ORDER BY LENGTH(user_id), user_id")
         balances = {r["user_id"]: r["balance"] for r in cur.fetchall()}
+        cur.execute("SELECT state, COUNT(*) AS cnt FROM tx_state GROUP BY state")
+        txs = {r["state"]: r["cnt"] for r in cur.fetchall()}
     conn.close()
-    return jsonify({"balances": balances}), 200
+    return jsonify({"balances": balances, "tx_summary": txs}), 200
 
-# --- РІВЕНЬ 1: Атомарне списання коштів ---
+
+# --- РІВЕНЬ 1: Атомарне списання та компенсуюче повернення ---
 @app.route("/charge", methods=["POST"])
 def charge_l1():
     data = request.json
@@ -63,7 +96,7 @@ def charge_l1():
         with conn.cursor() as cur:
             affected = cur.execute(
                 "UPDATE accounts SET balance = balance - %s WHERE user_id = %s AND balance >= %s",
-                (amount, uid, amount)
+                (amount, uid, amount),
             )
             if affected == 0:
                 conn.rollback()
@@ -72,6 +105,18 @@ def charge_l1():
         return jsonify({"status": "charged"}), 200
     finally:
         conn.close()
+
+
+@app.route("/refund", methods=["POST"])
+def refund_l1():
+    data = request.json
+    conn = get_db()
+    with conn.cursor() as cur:
+        cur.execute("UPDATE accounts SET balance = balance + %s WHERE user_id = %s", (int(data["amount"]), data["user"]))
+    conn.commit()
+    conn.close()
+    return jsonify({"status": "refunded"}), 200
+
 
 # --- РІВЕНЬ 2: Протокол двофазного підтвердження (2PC Participant Contract) ---
 @app.route("/tx/<tx_id>/prepare", methods=["POST"])
@@ -89,7 +134,7 @@ def tx_prepare(tx_id):
 
             affected = cur.execute(
                 "UPDATE accounts SET balance = balance - %s WHERE user_id = %s AND balance >= %s",
-                (amount, uid, amount)
+                (amount, uid, amount),
             )
             if affected == 0:
                 cur.execute("INSERT INTO tx_state VALUES (%s, %s, %s, 'ABORTED')", (tx_id, uid, amount))
@@ -101,6 +146,7 @@ def tx_prepare(tx_id):
         return jsonify({"vote": "YES"}), 200
     finally:
         conn.close()
+
 
 @app.route("/tx/<tx_id>/commit", methods=["POST"])
 def tx_commit(tx_id):
@@ -117,6 +163,7 @@ def tx_commit(tx_id):
             return jsonify({"state": "COMMITTED"}), 200
     finally:
         conn.close()
+
 
 @app.route("/tx/<tx_id>/abort", methods=["POST"])
 def tx_abort(tx_id):
@@ -137,6 +184,7 @@ def tx_abort(tx_id):
     finally:
         conn.close()
 
+
 @app.route("/tx/<tx_id>", methods=["GET"])
 def tx_status(tx_id):
     conn = get_db()
@@ -147,6 +195,7 @@ def tx_status(tx_id):
     if not row:
         return jsonify({"error": "unknown_tx"}), 404
     return jsonify({"state": row["state"]}), 200
+
 
 if __name__ == "__main__":
     init_db()
